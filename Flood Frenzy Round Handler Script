@@ -1,0 +1,1063 @@
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local StarterPlayer = game:GetService("StarterPlayer")
+
+-- Disable automatic respawn. We will control respawns manually.
+Players.CharacterAutoLoads = false
+
+local LavaModule = require(ReplicatedStorage.Modules.LavaHandler)
+local PlayerData = require(ServerScriptService.PlayerData.Manager)
+
+local lobby = Workspace:WaitForChild("Lobby")
+local GearsFolder = ReplicatedStorage:FindFirstChild("Gears")
+
+-- Gamepass IDs
+local DOUBLE_CASH_GAMEPASS_ID = 1585737568 -- 2x Cash gamepass
+
+-- Events
+local ProductPurchasedEvent: BindableEvent = ReplicatedStorage:WaitForChild("ProductPurchased")
+local RoundEndedEvent = Instance.new("BindableEvent")
+local RoundStateChanged = ReplicatedStorage.Remotes:FindFirstChild("RoundStateChanged")
+local HeightBarSet = ReplicatedStorage.Remotes:WaitForChild("HeightBar_Set")
+local HeightBarHide = ReplicatedStorage.Remotes:WaitForChild("HeightBar_Hide")
+local SoundPlayRemote = ReplicatedStorage.Remotes:WaitForChild("SoundPlay")
+local WinnerUIRemote = ReplicatedStorage.Remotes:WaitForChild("WinnerUI")
+
+-- remotes for spectating flow
+local ForceSpectateRemote = ReplicatedStorage.Remotes:WaitForChild("ForceSpectate")
+local BackToLobbyRemote = ReplicatedStorage.Remotes:WaitForChild("BackToLobby")
+local ReviveRemote = ReplicatedStorage.Remotes:WaitForChild("Revive")
+
+-- Global replicated round flag
+ReplicatedStorage:SetAttribute("RoundActive", false)
+
+-- Round state
+local roundActive = false
+local currentTopY, currentBottomY = nil, nil
+local roundEnded = false
+local reviveCredits = {}
+local RoundPlayers = {}
+
+-- store cloned tools for each player when they die
+local savedGears = {}
+
+-- map and helper references usable from PlayerAdded
+local currentMap = nil
+local getSafeRevivePoint = nil
+local getNthSafeRevivePoint = nil
+local spawnPlr = nil
+
+-- AFK / In-round support
+local AFK_ATTRIBUTE_NAME = "AFK"
+local IN_ROUND_ATTRIBUTE = "InRound"
+local AFK_START_ATTRIBUTE = "AFKStart" -- used by AFK timer system
+
+local function isPlayerAFK(player)
+	return player:GetAttribute(AFK_ATTRIBUTE_NAME) == true
+end
+
+local function getNonAFKPlayers()
+	local list = {}
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if not isPlayerAFK(plr) then
+			table.insert(list, plr)
+		end
+	end
+
+	return list
+end
+
+-- Moved out so PlayerRemoving can see them
+local alivePlayers = {}
+local diedConnections = {}
+local winners = {}
+local hasWon = {}
+local winnerRewards = {}
+
+---------------------------------------------------------------------
+-- Helper: fully reset character effects (speed, jump, forces, tools)
+---------------------------------------------------------------------
+local function resetCharacterEffects(player)
+	if not player then return end
+
+	-- Remove tools from backpack and character
+	local function clearTools(plr)
+		if plr.Backpack then
+			for _, tool in ipairs(plr.Backpack:GetChildren()) do
+				if tool:IsA("Tool") then
+					tool:Destroy()
+				end
+			end
+		end
+
+		local char = plr.Character
+		if char then
+			for _, tool in ipairs(char:GetChildren()) do
+				if tool:IsA("Tool") then
+					tool:Destroy()
+				end
+			end
+		end
+	end
+
+	clearTools(player)
+
+	local character = player.Character
+	if not character then return end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		-- Reset to StarterPlayer defaults to avoid hardcoding values
+		humanoid.WalkSpeed = StarterPlayer.CharacterWalkSpeed
+		humanoid.JumpPower = StarterPlayer.CharacterJumpPower
+		humanoid.JumpHeight = StarterPlayer.CharacterJumpHeight
+		humanoid.UseJumpPower = StarterPlayer.CharacterUseJumpPower
+
+		-- Optional: clear any custom states that might be lingering
+		humanoid.PlatformStand = false
+		humanoid.Sit = false
+	end
+
+	-- Clear any velocity / force objects that could be added by tools
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	if hrp then
+		for _, obj in ipairs(hrp:GetChildren()) do
+			if obj:IsA("BodyMover")
+				or obj:IsA("VectorForce")
+				or obj:IsA("LinearVelocity")
+				or obj:IsA("AngularVelocity")
+				or obj:IsA("BodyVelocity")
+				or obj:IsA("BodyPosition")
+				or obj:IsA("BodyGyro")
+				or obj:IsA("BodyForce") then
+				obj:Destroy()
+			end
+		end
+	end
+end
+
+---------------------------------------------------------------------
+-- save & restore player gears across revives
+---------------------------------------------------------------------
+local function savePlayerGears(player)
+	if not player then return end
+
+	local gears = {}
+
+	local function grabTools(container)
+		if not container then return end
+		for _, inst in ipairs(container:GetChildren()) do
+			if inst:IsA("Tool") then
+				-- Clone into memory (unparented); we'll parent on restore
+				local clone = inst:Clone()
+				clone.Parent = nil
+				table.insert(gears, clone)
+			end
+		end
+	end
+
+	grabTools(player:FindFirstChild("Backpack"))
+	if player.Character then
+		grabTools(player.Character)
+	end
+
+	savedGears[player] = gears
+end
+
+local function restorePlayerGears(player)
+	local gears = savedGears[player]
+	if not gears or #gears == 0 then return end
+
+	local backpack = player:FindFirstChild("Backpack")
+	if not backpack then
+		backpack = player:WaitForChild("Backpack", 5)
+		if not backpack then return end
+	end
+
+	for _, toolClone in ipairs(gears) do
+		if toolClone and toolClone.Parent == nil then
+			toolClone.Parent = backpack
+		elseif toolClone then
+			local fresh = toolClone:Clone()
+			fresh.Parent = backpack
+		end
+	end
+end
+
+---------------------------------------------------------------------
+-- Helper: give starting gears (shop, gamepass, playtime)
+---------------------------------------------------------------------
+local function giveStartingGears(player)
+	if not player then return end
+
+	-- Equip ALL purchased per-round gears
+	local purchasedFolder = player:FindFirstChild("PurchasedItems")
+	if purchasedFolder and GearsFolder then
+		for _, val in ipairs(purchasedFolder:GetChildren()) do
+			local gearTemplate = GearsFolder:FindFirstChild(val.Name)
+			if gearTemplate then
+				gearTemplate:Clone().Parent = player:WaitForChild("Backpack")
+			end
+		end
+	end
+
+	-- Gamepass gears
+	local gpFolder = player:FindFirstChild("GamePassItems")
+	if gpFolder then
+		local gpGearsFolder = ReplicatedStorage:FindFirstChild("GamepassGears")
+		for _, gearVal in ipairs(gpFolder:GetChildren()) do
+			local template = gpGearsFolder and gpGearsFolder:FindFirstChild(gearVal.Name)
+			if template then
+				template:Clone().Parent = player:WaitForChild("Backpack")
+			end
+		end
+	end
+
+	-- Playtime reward gears (per server)
+	local playtimeFolder = player:FindFirstChild("PlaytimeGears")
+	if playtimeFolder then
+		for _, tool in ipairs(playtimeFolder:GetChildren()) do
+			if tool:IsA("Tool") then
+				local clone = tool:Clone()
+				clone:SetAttribute("FromPlaytimeReward", true)
+				clone.Parent = player:WaitForChild("Backpack")
+			end
+		end
+	end
+end
+
+---------------------------------------------------------------------
+-- Helper: calculate win reward
+---------------------------------------------------------------------
+local function getWinReward(player)
+	local baseReward = 200
+	local finalReward = baseReward
+
+	local success, ownsPass = pcall(function()
+		return MarketplaceService:UserOwnsGamePassAsync(player.UserId, DOUBLE_CASH_GAMEPASS_ID)
+	end)
+
+	if success and ownsPass then
+		finalReward = baseReward * 2
+	end
+
+	return finalReward
+end
+
+---------------------------------------------------------------------
+-- Helper: reward a single winner
+---------------------------------------------------------------------
+local function rewardPlayerWin(player)
+	local reward = getWinReward(player)
+
+	PlayerData.AdjustCoins(player, reward)
+	PlayerData.AdjustWins(player, 1)
+
+	LavaModule.UpdateUI_timer(player.Name .. " WON!")
+
+	return reward
+end
+
+---------------------------------------------------------------------
+-- Helper: update alive UI and end round if none left
+---------------------------------------------------------------------
+local function updateAliveUIAndEndIfNeeded()
+	if not roundActive then return end
+
+	local aliveCount = 0
+	for _ in pairs(alivePlayers) do
+		aliveCount += 1
+	end
+
+	LavaModule.UpdateUI_Players("Players alive: " .. aliveCount)
+
+	if aliveCount == 0 and not roundEnded then
+		-- Immediately mark the round as over
+		roundEnded = true
+		roundActive = false
+		pcall(function()
+			ReplicatedStorage:SetAttribute("RoundActive", false)
+		end)
+
+		-- Tell any lava / countdown logic to stop NOW
+		pcall(function()
+			ReplicatedStorage:SetAttribute("LavaRise", false)
+		end)
+
+		RoundEndedEvent:Fire()
+	end
+end
+
+---------------------------------------------------------------------
+-- Helper: remove player from round (used for leaving)
+---------------------------------------------------------------------
+local function removeFromRound(plr)
+	if alivePlayers[plr] then
+		alivePlayers[plr] = nil
+	end
+
+	local conn = diedConnections[plr]
+	if conn then
+		conn:Disconnect()
+		diedConnections[plr] = nil
+	end
+
+	reviveCredits[plr] = nil
+	savedGears[plr] = nil -- clear saved gears when they fully leave
+
+	-- Mark them no longer in round so AFK can be allowed again
+	if plr and plr.Parent then
+		plr:SetAttribute(IN_ROUND_ATTRIBUTE, false)
+	end
+
+	updateAliveUIAndEndIfNeeded()
+end
+
+---------------------------------------------------------------------
+-- Product purchases (revives)
+---------------------------------------------------------------------
+ProductPurchasedEvent.Event:Connect(function(prod, plr)
+	if prod == 3463651461 then
+		reviveCredits[plr] = (reviveCredits[plr] or 0) + 1
+	end
+end)
+
+-- Revive remote:
+--  • mode == "FREE" → consume a FreeRevives credit and add a revive credit
+--  • otherwise     → treat as paid/normal revive (dev product etc.)
+ReviveRemote.OnServerEvent:Connect(function(plr, mode)
+	-- Only allow if the round is active and player is currently dead
+	if not roundActive or roundEnded then return end
+	if alivePlayers[plr] then return end -- already alive
+
+	if mode == "FREE" then
+		-- Check they actually have a free revive credit
+		local free = plr:GetAttribute("FreeRevives") or 0
+		if free <= 0 then
+			return
+		end
+
+		-- Consume one free revive; PlayerDataLoader listens to this and updates profile.Data.FreeRevives
+		plr:SetAttribute("FreeRevives", free - 1)
+	end
+
+	-- Grant a revive credit that the Died loop will use
+	reviveCredits[plr] = (reviveCredits[plr] or 0) + 1
+end)
+
+
+---------------------------------------------------------------------
+-- BackToLobby handler (from client)
+---------------------------------------------------------------------
+BackToLobbyRemote.OnServerEvent:Connect(function(plr)
+	-- Player wants to leave spectating and just stay in lobby.
+	alivePlayers[plr] = nil
+
+	local conn = diedConnections[plr]
+	if conn then
+		conn:Disconnect()
+		diedConnections[plr] = nil
+	end
+
+	reviveCredits[plr] = nil
+	savedGears[plr] = nil -- ⭐ no need to keep their saved tools now
+
+	if plr and plr.Parent then
+		plr:SetAttribute(IN_ROUND_ATTRIBUTE, false)
+	end
+
+	local lobbySpawn = lobby:FindFirstChild("SpawnLocation")
+
+	plr:LoadCharacter()
+	if lobbySpawn then
+		task.delay(0.1, function()
+			if plr.Character then
+				LavaModule.TeleportPlayerTo(plr, lobbySpawn)
+			end
+		end)
+	end
+
+	updateAliveUIAndEndIfNeeded()
+end)
+
+---------------------------------------------------------------------
+-- Late joiners (height bar) + default attributes
+---------------------------------------------------------------------
+Players.PlayerAdded:Connect(function(plr)
+	-- Make sure they have a character when they join
+	if not plr.Character then
+		plr:LoadCharacter()
+	end
+
+	-- Ensure attributes exist and default to false
+	if plr:GetAttribute(AFK_ATTRIBUTE_NAME) == nil then
+		plr:SetAttribute(AFK_ATTRIBUTE_NAME, false)
+	end
+	if plr:GetAttribute(IN_ROUND_ATTRIBUTE) == nil then
+		plr:SetAttribute(IN_ROUND_ATTRIBUTE, false)
+	end
+
+	-- Tell this player the current round state
+	if RoundStateChanged then
+		RoundStateChanged:FireClient(plr, roundActive)
+	end
+
+	-- Sync height bar for late joiners
+	if roundActive and currentTopY and currentBottomY then
+		HeightBarSet:FireClient(plr, currentTopY, currentBottomY)
+	else
+		-- hide if we’re not in an active round
+		HeightBarHide:FireClient(plr)
+	end
+
+	-- if they join mid-round, fully add them to the round
+	if roundActive and not roundEnded and currentMap and spawnPlr then
+		task.spawn(function()
+			local character = plr.Character or plr.CharacterAdded:Wait()
+			if not character then return end
+
+			-- mark them as in-round and track them
+			plr:SetAttribute(IN_ROUND_ATTRIBUTE, true)
+			table.insert(RoundPlayers, plr)
+
+			-- clear leftovers
+			resetCharacterEffects(plr)
+
+			-- pick the revive spawn 3 parts away from the lava
+			local target = nil
+			if getNthSafeRevivePoint then
+				target = getNthSafeRevivePoint(currentMap, 3)
+			end
+			if not target and getSafeRevivePoint then
+				target = getSafeRevivePoint(currentMap)
+			end
+
+			-- actually spawn them into the round (not a revive)
+			spawnPlr(plr, target, false)
+
+			-- give them the same starting gears as everyone else
+			giveStartingGears(plr)
+
+			updateAliveUIAndEndIfNeeded()
+		end)
+	end
+end)
+
+-- Also initialize attributes / characters for players already in-game when script starts
+for _, plr in ipairs(Players:GetPlayers()) do
+	if not plr.Character then
+		plr:LoadCharacter()
+	end
+	if plr:GetAttribute(AFK_ATTRIBUTE_NAME) == nil then
+		plr:SetAttribute(AFK_ATTRIBUTE_NAME, false)
+	end
+	if plr:GetAttribute(IN_ROUND_ATTRIBUTE) == nil then
+		plr:SetAttribute(IN_ROUND_ATTRIBUTE, false)
+	end
+end
+
+---------------------------------------------------------------------
+-- Handle players leaving mid-round
+---------------------------------------------------------------------
+Players.PlayerRemoving:Connect(function(plr)
+	if roundActive then
+		-- Treat leaving exactly like being out of the round
+		removeFromRound(plr)
+	else
+		-- Just cleanup if no round active
+		reviveCredits[plr] = nil
+		savedGears[plr] = nil -- ensure cleared even if no round
+	end
+
+	-- Also remove from RoundPlayers if they were in it
+	for i, p in ipairs(RoundPlayers) do
+		if p == plr then
+			table.remove(RoundPlayers, i)
+			break
+		end
+	end
+end)
+
+---------------------------------------------------------------------
+-- MAIN ROUND LOOP
+---------------------------------------------------------------------
+while true do
+	-- Reset round state
+	roundEnded = false
+	table.clear(RoundPlayers)
+
+	-- Clear tracking for new round
+	table.clear(alivePlayers)
+	table.clear(diedConnections)
+	table.clear(winners)
+	table.clear(hasWon)
+	table.clear(winnerRewards)
+	table.clear(savedGears) -- clear any stale gear snapshots
+
+	LavaModule.UpdateUI_Players("Round is starting soon...")
+
+	-- Wait only for at least 1 NON-AFK player (when server is empty / all AFK)
+	if #getNonAFKPlayers() == 0 then
+		repeat
+			local count = #getNonAFKPlayers()
+			LavaModule.UpdateUI_Players("Waiting for players... (" .. count .. "/1)")
+			task.wait(2)
+		until #getNonAFKPlayers() >= 1
+	end
+
+	LavaModule.UpdateUI_Players("Go to the shop and buy gears!")
+
+	-- Remove old map
+	if Workspace:FindFirstChild("Map") then
+		Workspace.Map:Destroy()
+	end
+
+	-- Spawn map
+	local newMap = LavaModule.SpawnRandomMap()
+	if not newMap then
+		warn("No maps available!")
+		return
+	end
+
+	currentMap = newMap -- so PlayerAdded can use the current map
+
+	-- force revive parts invisible + non-collide each round
+	local function setupReviveParts(map)
+		local folder = map:FindFirstChild("ReviveSpawns", true)
+		if folder then
+			for _, obj in ipairs(folder:GetChildren()) do
+				if obj:IsA("BasePart") then
+					obj.Transparency = 1
+					obj.CanCollide = false
+				end
+			end
+		end
+	end
+	setupReviveParts(newMap)
+
+	-- Compute height bar
+	local heightPart = newMap:FindFirstChild("HeightBar")
+	if heightPart and heightPart:IsA("BasePart") then
+		currentTopY = heightPart.Position.Y + heightPart.Size.Y / 2
+		currentBottomY = heightPart.Position.Y - heightPart.Size.Y / 2
+	else
+		currentTopY, currentBottomY = 50, 0
+	end
+
+	local lobbySpawn = lobby:FindFirstChild("SpawnLocation")
+	local targetPart = newMap:WaitForChild("SpecialParts"):WaitForChild("Ceiling")
+	local winPart = newMap:WaitForChild("SpecialParts"):WaitForChild("WinButton")
+
+	-- Countdown
+	for i = 8, 1, -1 do
+		LavaModule.UpdateUI_timer("Round starts in " .. i .. "...")
+		task.wait(1)
+	end
+
+	-- Mark round active
+	roundActive = true
+	pcall(function()
+		ReplicatedStorage:SetAttribute("RoundActive", true)
+	end)
+	if RoundStateChanged then
+		RoundStateChanged:FireAllClients(true)
+	end
+	HeightBarSet:FireAllClients(currentTopY, currentBottomY)
+
+	---------------------------------------------------------------------
+	-- SAFE REVIVE SPAWNER (avoids lava during revive)
+	---------------------------------------------------------------------
+	getSafeRevivePoint = function(map)
+		-- find ReviveSpawns anywhere under the map
+		local folder = map:FindFirstChild("ReviveSpawns", true)
+		if not folder then return nil end
+
+		local lava = Workspace:FindFirstChild("lava")
+		local lavaHeight = lava and (lava.Position.Y + lava.Size.Y / 2) or -math.huge
+
+		local allPoints = {}
+		local safePoints = {}
+
+		for _, part in ipairs(folder:GetChildren()) do
+			if part:IsA("BasePart") then
+				table.insert(allPoints, part)
+				if part.Position.Y > lavaHeight then
+					table.insert(safePoints, part)
+				end
+			end
+		end
+
+		if #allPoints == 0 then return nil end
+
+		table.sort(allPoints, function(a, b)
+			return a.Position.Y < b.Position.Y
+		end)
+
+		if #safePoints > 0 then
+			table.sort(safePoints, function(a, b)
+				return a.Position.Y < b.Position.Y
+			end)
+			-- lowest safe above lava
+			return safePoints[1]
+		else
+			-- all revive spawns are in / under lava → use the highest one as fallback
+			return allPoints[#allPoints]
+		end
+	end
+
+	-- get the N-th safe revive part above the lava
+	-- n = 0 → closest above lava
+	-- n = 3 → "3 revive parts away from the lava" (4th safe one up)
+	getNthSafeRevivePoint = function(map, n)
+		local folder = map:FindFirstChild("ReviveSpawns", true)
+		if not folder then return nil end
+
+		local lava = Workspace:FindFirstChild("lava")
+		local lavaHeight = lava and (lava.Position.Y + lava.Size.Y / 2) or -math.huge
+
+		local safePoints = {}
+
+		for _, part in ipairs(folder:GetChildren()) do
+			if part:IsA("BasePart") and part.Position.Y > lavaHeight then
+				table.insert(safePoints, part)
+			end
+		end
+
+		if #safePoints == 0 then
+			return nil
+		end
+
+		table.sort(safePoints, function(a, b)
+			return a.Position.Y < b.Position.Y
+		end)
+
+		local index = 1 + n -- 0 = closest, 1 = one above, etc.
+		if index > #safePoints then
+			index = #safePoints -- clamp to highest safe if not enough parts
+		end
+
+		return safePoints[index]
+	end
+
+	---------------------------------------------------------------------
+	-- Spawn players
+	---------------------------------------------------------------------
+	local spawnParts = newMap:FindFirstChild("Spawns") and newMap.Spawns:FindFirstChild("SPAWN")
+
+	-- Only add NON-AFK players who have a valid character + humanoid at round start
+	for _, player in ipairs(getNonAFKPlayers()) do
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+		if character and humanoid and humanoid.Health > 0 then
+			table.insert(RoundPlayers, player)
+
+			-- Mark them as in-round initially
+			player:SetAttribute(IN_ROUND_ATTRIBUTE, true)
+
+			-- Make sure any leftover effects/tools from previous round are cleared
+			resetCharacterEffects(player)
+
+			if spawnParts then
+				LavaModule.TeleportPlayerTo(player, spawnParts)
+			end
+
+			-- Give starting gears (shop, gamepass, playtime)
+			giveStartingGears(player)
+		else
+			-- Player is mid-reset / no character → they just miss this round
+		end
+	end
+
+	---------------------------------------------------------------------
+	-- Alive tracking
+	---------------------------------------------------------------------
+	-- NOTE: respawnTarget is a Part (ReviveSpawn, SPAWN, lobby spawn, etc.)
+	spawnPlr = function(splr, respawnTarget, isRevive)
+		local existCon = diedConnections[splr]
+		if existCon then
+			existCon:Disconnect()
+		end
+
+		local character = splr.Character
+		if not character then
+			character = splr.CharacterAdded:Wait()
+		end
+
+		local humanoid = character:FindFirstChild("Humanoid")
+		if not humanoid then return end
+
+		if respawnTarget then
+			-- pass the part only; let TeleportPlayerTo use part.CFrame
+			LavaModule.TeleportPlayerTo(splr, respawnTarget)
+		end
+
+		-- If this is a revive, restore their saved tools
+		if isRevive then
+			restorePlayerGears(splr)
+		end
+
+		-- They are now alive and actively in the round (covers revives too)
+		splr:SetAttribute(IN_ROUND_ATTRIBUTE, true)
+		alivePlayers[splr] = true
+
+		diedConnections[splr] = humanoid.Died:Connect(function()
+			-- They are no longer actively in the round (dead/spectating)
+			splr:SetAttribute(IN_ROUND_ATTRIBUTE, false)
+			
+			-- Reward players for dying (with 2x cash gamepass support)
+			local deathBaseReward = 50
+			local deathReward = deathBaseReward
+
+			local success, ownsPass = pcall(function()
+				return MarketplaceService:UserOwnsGamePassAsync(splr.UserId, DOUBLE_CASH_GAMEPASS_ID)
+			end)
+
+			if success and ownsPass then
+				deathReward = deathBaseReward * 2
+			end
+
+			PlayerData.AdjustCoins(splr, deathReward)
+
+
+
+			-- Tell this player to start spectating
+			if ForceSpectateRemote then
+				ForceSpectateRemote:FireClient(splr, "START")
+			end
+
+			-- If they're AFK, restart their AFK timer from this moment
+			if splr:GetAttribute(AFK_ATTRIBUTE_NAME) == true then
+				splr:SetAttribute(AFK_START_ATTRIBUTE, os.time())
+			end
+
+			-- Save last pos for revive
+			local hrp = character:FindFirstChild("HumanoidRootPart")
+			local lastPos = hrp and hrp.Position
+
+			alivePlayers[splr] = nil
+			updateAliveUIAndEndIfNeeded()
+
+			-- snapshot their tools so we can give them back on revive
+			savePlayerGears(splr)
+
+			-- reset this player's items immediately on death (data/UI)
+			if _G.ResetPlayerItems then
+				pcall(function()
+					_G.ResetPlayerItems(splr)
+				end)
+			end
+
+			if roundEnded then
+				return
+			end
+
+			-- REVIVE LOOP (player revives ONLY when a revive credit is manually added)
+			task.spawn(function()
+				while roundActive and not roundEnded do
+
+					-- Player has ANY revive credit? (free revive or dev product)
+					if reviveCredits[splr] and reviveCredits[splr] >= 1 then
+
+						reviveCredits[splr] -= 1
+						splr:SetAttribute("Immune", tick() + 8)
+
+						splr:LoadCharacter()
+
+						-- pick safe revive part
+						local safePoint = getSafeRevivePoint(newMap)
+
+						if safePoint then
+							spawnPlr(splr, safePoint, true)
+						elseif spawnParts then
+							spawnPlr(splr, spawnParts, true)
+						else
+							spawnPlr(splr, nil, true)
+						end
+
+						alivePlayers[splr] = true
+						updateAliveUIAndEndIfNeeded()
+
+						-- stop spectating on revive
+						if ForceSpectateRemote then
+							ForceSpectateRemote:FireClient(splr, "STOP")
+						end
+
+						break -- revival successful
+					end
+
+					-- End loop if something revived them or round ended
+					if alivePlayers[splr] or not roundActive or roundEnded then
+						break
+					end
+
+					task.wait(1)
+				end
+			end)
+		end)
+	end
+
+	-- Initial spawn (not revives)
+	for _, player in ipairs(RoundPlayers) do
+		spawnPlr(player, nil, false)
+	end
+
+	-- Initial alive display
+	updateAliveUIAndEndIfNeeded()
+
+	---------------------------------------------------------------------
+	-- WIN Detection
+	---------------------------------------------------------------------
+	if winPart then
+		winPart.Touched:Connect(function(hit)
+			local character = hit.Parent
+			if not character then return end
+
+			local player = Players:GetPlayerFromCharacter(character)
+			if not player then return end
+
+			local humanoid = character:FindFirstChild("Humanoid")
+			if not humanoid or humanoid.Health <= 0 then return end
+
+			-- must be during an active, not-ended round
+			if not roundActive or roundEnded then return end
+
+			-- player must still be tracked as alive in this round
+			if not alivePlayers[player] then return end
+
+			-- and flagged as "in round"
+			if not player:GetAttribute(IN_ROUND_ATTRIBUTE) then
+				return
+			end
+
+			if hasWon[player] then return end
+
+			hasWon[player] = true
+			table.insert(winners, player)
+
+			alivePlayers[player] = nil
+
+			local conn = diedConnections[player]
+			if conn then conn:Disconnect() end
+			diedConnections[player] = nil
+
+			local reward = rewardPlayerWin(player)
+			winnerRewards[player] = reward
+
+			-- reset this player's items immediately on win
+			if _G.ResetPlayerItems then
+				pcall(function()
+					_G.ResetPlayerItems(player)
+				end)
+			end
+
+			-- also clear any active character effects / tools
+			resetCharacterEffects(player)
+
+			-- They are no longer in round once they win
+			player:SetAttribute(IN_ROUND_ATTRIBUTE, false)
+			savedGears[player] = nil -- no need to keep their revive snapshot
+
+			if lobbySpawn then
+				LavaModule.TeleportPlayerTo(player, lobbySpawn)
+			else
+				player:LoadCharacter()
+			end
+
+			-- If other players are still alive, winner goes into spectate (but no revive)
+			local anyAlive = false
+			for _ in pairs(alivePlayers) do
+				anyAlive = true
+				break
+			end
+
+			if anyAlive and roundActive and not roundEnded and ForceSpectateRemote then
+				-- use a different action so client knows this is a WIN spectate
+				ForceSpectateRemote:FireClient(player, "START_NO_REVIVE")
+			end
+
+			updateAliveUIAndEndIfNeeded()
+		end)
+	end
+
+	---------------------------------------------------------------------
+	-- Lava Rising + stop when lava reaches ceiling
+	---------------------------------------------------------------------
+	pcall(function()
+		ReplicatedStorage:SetAttribute("LavaRise", true)
+	end)
+
+	-- start the lava rising
+	task.spawn(function()
+		LavaModule.StartGrowing(targetPart, 160)
+	end)
+
+	-- helper to find the lava instance (Part or Model) anywhere in Workspace
+	local function findLava()
+		-- direct child first
+		local lava = Workspace:FindFirstChild("lava")
+		if lava then return lava end
+
+		-- fallback: search descendants just in case
+		for _, inst in ipairs(Workspace:GetDescendants()) do
+			if inst.Name == "lava" and (inst:IsA("BasePart") or inst:IsA("Model")) then
+				return inst
+			end
+		end
+		return nil
+	end
+
+	-- watch the lava height and end the round when it hits the ceiling
+	task.spawn(function()
+		-- wait until lava actually exists
+		local lava
+		repeat
+			lava = findLava()
+			if not roundActive or roundEnded then return end
+			task.wait(0.2)
+		until lava
+
+		local ceiling = targetPart
+
+		-- we want when the TOP of the lava reaches the BOTTOM of the ceiling
+		local ceilingBottomY = ceiling.Position.Y - ceiling.Size.Y / 2
+
+		while roundActive and not roundEnded and lava.Parent do
+			local lavaTopY
+
+			if lava:IsA("BasePart") then
+				lavaTopY = lava.Position.Y + lava.Size.Y / 2
+			elseif lava:IsA("Model") then
+				local cf, size = lava:GetBoundingBox()
+				lavaTopY = cf.Position.Y + size.Y / 2
+			else
+				break
+			end
+
+			if lavaTopY >= ceilingBottomY then
+				-- lava has filled the tower → end round
+				if not roundEnded then
+					roundEnded = true
+					roundActive = false
+
+					pcall(function()
+						ReplicatedStorage:SetAttribute("RoundActive", false)
+					end)
+					pcall(function()
+						ReplicatedStorage:SetAttribute("LavaRise", false)
+					end)
+
+					LavaModule.UpdateUI_timer("The lava reached the top! Round over.")
+					RoundEndedEvent:Fire()
+				end
+				break
+			end
+
+			task.wait(0.1) -- check 10x per second
+		end
+	end)
+
+
+	---------------------------------------------------------------------
+	-- WAIT FOR ROUND END
+	---------------------------------------------------------------------
+	while not roundEnded do
+		RoundEndedEvent.Event:Wait()
+	end
+
+	---------------------------------------------------------------------
+	-- Round Cleanup
+	---------------------------------------------------------------------
+	roundActive = false
+	pcall(function()
+		ReplicatedStorage:SetAttribute("RoundActive", false)
+	end)
+	if RoundStateChanged then
+		RoundStateChanged:FireAllClients(false)
+	end
+	currentTopY, currentBottomY = nil, nil
+	HeightBarHide:FireAllClients()
+
+	-- All players are no longer considered "in round"
+	for _, plr in ipairs(Players:GetPlayers()) do
+		plr:SetAttribute(IN_ROUND_ATTRIBUTE, false)
+	end
+
+	pcall(function() ReplicatedStorage:SetAttribute("LavaRise", false) end)
+	pcall(function() LavaModule.ClearRoundState() end)
+
+	if Workspace:FindFirstChild("lava") then
+		pcall(function()
+			Workspace.lava:Destroy()
+		end)
+	end
+
+	for splr, conn in pairs(diedConnections) do
+		if conn then
+			pcall(function()
+				conn:Disconnect()
+			end)
+		end
+		diedConnections[splr] = nil
+	end
+
+	--  IMMEDIATELY respawn everyone in the lobby as soon as the round ends
+	local lobbySpawnEnd = lobby:FindFirstChild("SpawnLocation")
+	for _, plr in ipairs(Players:GetPlayers()) do
+		reviveCredits[plr] = nil
+		alivePlayers[plr] = nil
+		savedGears[plr] = nil --  wipe revive gear snapshots for new round
+
+		plr:LoadCharacter()
+
+		if lobbySpawnEnd then
+			task.delay(0.2, function()
+				if plr.Character then
+					LavaModule.TeleportPlayerTo(plr, lobbySpawnEnd)
+				end
+			end)
+		end
+	end
+
+	---------------------------------------------------------------------
+	-- WINNER UI DISPLAY
+	---------------------------------------------------------------------
+	local payload = {}
+	for _, plr in ipairs(winners) do
+		table.insert(payload, {
+			Name = plr.Name,
+			UserId = plr.UserId,
+			Reward = winnerRewards[plr] or 0
+		})
+	end
+
+	if #winners > 0 then
+		LavaModule.UpdateUI_timer("Round over! " .. tostring(#winners) .. " winner(s)!")
+	else
+		LavaModule.UpdateUI_timer("No winners this round!")
+	end
+
+	--  Always show the Winner UI, even if there are no winners
+	WinnerUIRemote:FireAllClients("SHOW", payload)
+
+
+	task.wait(5)
+	WinnerUIRemote:FireAllClients("HIDE")
+
+	---------------------------------------------------------------------
+	-- Reset (between rounds)
+	---------------------------------------------------------------------
+	for _, player in ipairs(Players:GetPlayers()) do
+		resetCharacterEffects(player)
+	end
+
+	LavaModule.UpdateUI_Players("Round is starting soon...")
+	for i = 10, 1, -1 do
+		LavaModule.UpdateUI_timer("Intermission: " .. i)
+		task.wait(1)
+	end
+end
